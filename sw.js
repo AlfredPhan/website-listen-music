@@ -4,7 +4,7 @@
 // Toàn bộ giao diện lấy từ một bộ nhớ đệm có đánh số phiên bản, nên không bao giờ
 // trộn index.html mới với app.js cũ. MỖI LẦN SỬA GIAO DIỆN: tăng số phiên bản dưới đây.
 // Trình duyệt sẽ tải bản mới ở nền và dùng nó từ lần mở app tiếp theo.
-const CACHE = 'duongve-v4';
+const CACHE = 'duongve-v5';
 const SHELL = [
   './', 'index.html', 'style.css', 'fonts.css', 'meta.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',

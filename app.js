@@ -122,6 +122,22 @@
     t.onabort = () => reject(t.error || new Error('Giao dịch bị huỷ'));
   });
 
+  // Tên bài / ca sĩ đã đọc từ file ở lần trước, để tìm kiếm và sắp xếp đúng ngay khi mở app
+  const tagCache = new Map();
+  const loadTagCache = () => withStore(META, 'readonly', (store, t, resolve, reject) => {
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const c = req.result;
+      if (!c) return;
+      const { id, v, title, artist } = c.value;
+      if (v === META_V) tagCache.set(id, { title, artist });
+      c.continue();
+    };
+    t.oncomplete = () => resolve(tagCache);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('Giao dịch bị huỷ'));
+  });
+
   // ================= Tiện ích =================
   function loadState() {
     try { return JSON.parse(localStorage.getItem('nn-state') || '{}'); } catch { return {}; }
@@ -142,15 +158,101 @@
   }
   const pad2 = (n) => String(n).padStart(2, '0');
 
-  // "Ca sĩ - Tên bài.mp3" -> { artist, title }
-  function parseName(filename) {
-    const base = filename.replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim();
-    const parts = base.split(/\s+[-–—]\s+/);
-    if (parts.length >= 2) {
-      return { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim(), named: true };
+  // ---- names:start
+  // Tách tên bài và ca sĩ từ tên file hoặc từ tên bài trong thẻ ID3.
+  // Hiểu cả dạng "Ca sĩ - Tên bài" lẫn tên video tải từ YouTube/TikTok:
+  // "Tên bài (Remix) - Ca sĩ ♫ mô tả [mã video]", "TÊN BÀI | CA SĨ | OFFICIAL MV"
+  const NOISE_WORD = /\b(official|offical|music|video|mv|m\/v|lyrics?|audio|visuali[sz]er|4k|hd|hq|full|vietsub|engsub|karaoke|teaser|clip|\d+\s*kbps)\b/gi;
+  const isNoise = (s) => !s.replace(NOISE_WORD, '').replace(/[\s\-–—|/.,:()[\]]+/g, '');
+  const TITLEISH = /\b(remix|mashup|lofi|lo-fi|cover|acoustic|version|ver\.?|beat|instrumental|live|edm|vinahouse|nonstop|medley|remaster(ed)?|edit|demo)\b/i;
+  const LATIN = /[A-Za-zÀ-ỹ]/;
+  const NOTES = /[♫♪🎼🎵🎶]/u;
+  const PLACEHOLDER = new Set(['Bài hát không tên', 'Nhạc TikTok']);
+  // Dấu hiệu "đây là tên bài": chữ Remix/Live/Cover… trong ngoặc hoặc ở cuối (vd. "Tên bài (ctri Remix)")
+  const titleMark = (s) => {
+    if ((s.match(/\(([^)]*)\)/g) || []).some((p) => TITLEISH.test(p))) return true;
+    const last = s.replace(/\s+\d{2,4}$/, '').split(/\s+/).pop() || '';
+    return TITLEISH.test(last);
+  };
+  const cleanArtist = (s) => s.replace(/\s*[([](prod|produced)\b[^)\]]*[)\]]/gi, '').replace(/\s+/g, ' ').trim();
+  const normName = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd')
+    .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  // "Sơn Tùng M-TP" khớp "Sơn Tùng M-TP Official", "Đen" khớp "Đen Vâu"
+  const sameName = (a, b) => {
+    const x = normName(a), y = normName(b);
+    return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' '));
+  };
+
+  function parseName(raw, isFile) {
+    let s = String(raw || '');
+    if (isFile) s = s.replace(/\.[a-z0-9]{2,4}$/i, '');
+    const tiktok = /tiktok|ssstik|snaptik|musicaldown/i.test(s);
+    s = s
+      .replace(/^(ssstik\.io|snaptik(\.app)?|musicaldown(\.com)?|savefrom(\.net)?|y2mate(\.com)?)[\s_-]*/i, '')
+      .replace(/\s_\s/g, ' | ').replace(/_/g, ' ').replace(/[｜¦]/g, ' | ')
+      .replace(/^[\s♫♪🎼🎵🎶]+/u, '')                // nốt nhạc trang trí ở đầu
+      .replace(new RegExp('\\s*' + NOTES.source + '.*$', 'u'), '') // phần mô tả sau nốt nhạc
+      .replace(/\s*[[【][^\]】]*[\]】]/g, '')       // [mã video], [Official Lyric Video]
+      .replace(/\s*\(([^)]*)\)/g, (m, inner) => (isNoise(inner) ? '' : m))
+      .replace(/\s#\S+/g, '')
+      .replace(/\s+/g, ' ').trim();
+    if (/^\d+$/.test(s)) s = '';
+
+    const segs = s.split(/\s*\|\s*/).map((x) => x.trim()).filter((x) => x && !isNoise(x));
+    const dash = (segs[0] || '').split(/\s+[-–—]\s+/).filter((x) => x && !isNoise(x));
+    let title = dash[0] || '', artist = '', L = '', R = '';
+    if (dash.length >= 2) {
+      // Mặc định "Ca sĩ - Tên bài" (như README); chỉ đảo khi vế trước rõ là tên bài
+      L = dash[0]; R = dash.slice(1).join(' - ');
+      [title, artist] = titleMark(L) && !titleMark(R) ? [L, R] : [R, L];
+    } else if (dash.length === 1 && segs.length >= 2) {
+      // Kiểu YouTube "TÊN BÀI | CA SĨ"
+      [title, artist] = titleMark(segs[1]) && !titleMark(segs[0]) ? [segs[1], segs[0]] : [dash[0], segs[1]];
     }
-    return { artist: '', title: base, named: false };
+    title = title.trim();
+    artist = cleanArtist(artist);
+    const empty = !title;
+    if (empty) title = tiktok ? 'Nhạc TikTok' : 'Bài hát không tên';
+    return { artist, title, named: !!artist, empty, L, R };
   }
+
+  const isChannel = (s) => /\b(music|official|offical|channel|records?|entertainment|media|studio|tv|vn|label|production)\b/i.test(s);
+  const junkTag = (s) => /^\s*(track|bài|audio|untitled|unknown|new recording|kênh)\s*\d*\s*$/i.test(s)
+    || /(www\.|\.(com|net|org|vn|io)(\b|_))/i.test(s);
+
+  // Ghép thông tin trong file (rec) với tên đoán từ tên file (fallback). null = không có gì để dùng
+  function nameFromTags(fallback, rec) {
+    const raw = rec && rec.title && !junkTag(rec.title) ? rec.title : '';
+    const anyArtist = rec && rec.artist && !junkTag(rec.artist) ? cleanArtist(rec.artist) : '';
+    const tagArtist = anyArtist && !isChannel(anyArtist) ? anyArtist : '';
+    const fbReal = !PLACEHOLDER.has(fallback.title);
+    const p = raw ? parseName(raw, false) : null;
+    if ((!p || p.empty) && !tagArtist) return null;
+
+    let title = fallback.title, artist = '';
+    if (p && !p.empty) {
+      title = p.title; artist = p.artist;
+      if (p.L) {
+        // Tên bài trong file có dạng "A - B": vế nào trùng tên ca sĩ trong file thì là ca sĩ
+        const inL = sameName(p.L, anyArtist), inR = sameName(p.R, anyArtist);
+        if (inL !== inR) {
+          [artist, title] = inL ? [cleanArtist(p.L), p.R] : [cleanArtist(p.R), p.L];
+        } else if (tagArtist && titleMark(p.R) && !titleMark(p.L)) {
+          // "Bohemian Rhapsody - Remastered 2011" kèm ca sĩ "Queen": cả chuỗi là tên bài
+          title = p.L + ' - ' + p.R; artist = tagArtist;
+        }
+      }
+      // Tên trong file toàn chữ nước ngoài (vd. tiếng Trung) mà tên file có chữ Việt: giữ tên file
+      if (!LATIN.test(title) && LATIN.test(fallback.title) && fbReal) title = fallback.title;
+    }
+    // Tên file "Tên bài - Ca sĩ" bị đọc ngược: "ca sĩ" đoán từ tên file thật ra là tên bài
+    let fbArtist = fallback.artist || '';
+    if (fbArtist && normName(fbArtist) === normName(title)) fbArtist = fbReal ? fallback.title : '';
+    artist = artist || tagArtist || fbArtist;
+    if (artist && normName(artist) === normName(title)) artist = '';
+    return { title, artist };
+  }
+  // ---- names:end
 
   function hash(str) {
     let h = 2166136261;
@@ -556,14 +658,15 @@
     return rec;
   }
 
-  // Dùng thông tin trong file khi tên file không theo dạng "Ca sĩ - Tên bài"
+  // Ưu tiên tên bài / ca sĩ ghi trong file; tên file chỉ dùng khi file không có thông tin
   function applyTags(t, rec) {
-    if (t.named || t.tagged) return false;
+    if (t.tagged) return false;
     t.tagged = true;
-    let changed = false;
-    if (rec.title) { t.title = rec.title; changed = true; }
-    if (rec.artist) { t.artist = rec.artist; changed = true; }
-    return changed;
+    const n = nameFromTags(t, rec);
+    if (!n || (n.title === t.title && n.artist === t.artist)) return false;
+    t.title = n.title;
+    t.artist = n.artist;
+    return true;
   }
 
   function ensureArt(t) {
@@ -579,7 +682,7 @@
         }
         const run = () => extractMeta(t);
         const got = await (t.id === currentId ? run() : metaLimit(run)).catch(() => undefined);
-        if (got) { rec = got; metaPut(got).catch(() => {}); }
+        if (got) { rec = got; metaPut(got).catch(() => {}); tagCache.set(t.id, { title: got.title, artist: got.artist }); }
       }
       // Danh sách có thể đã được làm mới trong lúc chờ: ghi vào bản đang dùng
       const live = byId(t.id) || t;
@@ -712,6 +815,7 @@
     if (!tracks.length) setStatus('Đang tải…');
     let stored = [];
     try { stored = await idbMetaAll(); } catch { toast('Không mở được bộ nhớ của trình duyệt'); }
+    if (!tagCache.size) await loadTagCache().catch(() => {});
 
     // Hiện ngay danh sách đã biết (nhạc trên máy + danh sách lần trước), rồi mới hỏi mạng
     const cached = cachedRepoList();
@@ -731,13 +835,14 @@
       // Giữ tên lấy từ thẻ ID3 đã đọc trước đó
       const o = old.get(t.id);
       if (o && o.tagged) { t.title = o.title; t.artist = o.artist; t.tagged = true; }
+      else if (tagCache.has(t.id)) applyTags(t, tagCache.get(t.id));
       return t;
     };
     const byTitle = (a, b) => a.title.localeCompare(b.title, 'vi', { sensitivity: 'base', numeric: true });
 
     const repoTracks = names.map((name) => {
       const id = `repo:${name}`;
-      const { artist, title, named } = parseName(name);
+      const { artist, title, named } = parseName(name, true);
       return keep({
         id, title, artist, named, source: 'repo',
         url: `${MUSIC_DIR}/${encodeURIComponent(name)}`,
@@ -922,7 +1027,7 @@
       setAccent(art ? art.color : null);
       // Màn hình khoá đổi tên bài ngay; ảnh bìa cập nhật sau khi đọc xong
       updateMediaSession(t, fullArt.id === t.id ? fullArt.url : null);
-      ensureArt(t).then(() => { if (currentId === t.id) applyCurrentArt(t); });
+      ensureArt(t).then(() => { if (currentId === t.id) applyCurrentArt(byId(t.id) || t); });
     }
     $('playAllCount').textContent = tracks.length ? `${tracks.length} bài` : '';
     renderRecent();
@@ -1358,7 +1463,7 @@
     let ok = 0;
     for (const [i, f] of files.entries()) {
       setStatus(`Đang lưu ${i + 1}/${files.length}`);
-      const { artist, title } = parseName(f.name);
+      const { artist, title } = parseName(f.name, true);
       const id = `local:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       try {
         // Đọc ra ArrayBuffer trước: ổn định hơn khi lưu File của iOS vào IndexedDB
@@ -1425,7 +1530,7 @@
       : `Xoá bản tải về của "${t.title}"? (vẫn nghe online được)`;
     if (!confirm(msg)) return;
     try { await idbDel(t.id); } catch { toast('Xoá thất bại'); return; }
-    if (vanishes) metaDel(t.id).catch(() => {});
+    if (vanishes) { metaDel(t.id).catch(() => {}); tagCache.delete(t.id); }
     if (t.id === currentId && vanishes) {
       pause();
       audio.removeAttribute('src');
