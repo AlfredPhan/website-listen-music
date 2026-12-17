@@ -1,13 +1,35 @@
 // Lưu giao diện để mở được khi mạng yếu / mất mạng.
 // Không can thiệp vào file nhạc (iOS cần Range request trực tiếp cho <audio>).
-const CACHE = 'nhac-v1';
+//
+// Toàn bộ giao diện lấy từ một bộ nhớ đệm có đánh số phiên bản, nên không bao giờ
+// trộn index.html mới với app.js cũ. MỖI LẦN SỬA GIAO DIỆN: tăng số phiên bản dưới đây.
+// Trình duyệt sẽ tải bản mới ở nền và dùng nó từ lần mở app tiếp theo.
+const CACHE = 'duongve-v4';
 const SHELL = [
-  './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
+  './', 'index.html', 'style.css', 'fonts.css', 'meta.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
+  'fonts/be-vietnam-pro-latin-400.woff2',
+  'fonts/be-vietnam-pro-latin-500.woff2',
+  'fonts/be-vietnam-pro-latin-600.woff2',
+  'fonts/be-vietnam-pro-latin-700.woff2',
+  'fonts/be-vietnam-pro-latin-ext-400.woff2',
+  'fonts/be-vietnam-pro-latin-ext-500.woff2',
+  'fonts/be-vietnam-pro-latin-ext-600.woff2',
+  'fonts/be-vietnam-pro-latin-ext-700.woff2',
+  'fonts/be-vietnam-pro-vietnamese-400.woff2',
+  'fonts/be-vietnam-pro-vietnamese-500.woff2',
+  'fonts/be-vietnam-pro-vietnamese-600.woff2',
+  'fonts/be-vietnam-pro-vietnamese-700.woff2',
+  'fonts/big-shoulders-display-latin-ext.woff2',
+  'fonts/big-shoulders-display-latin.woff2',
+  'fonts/big-shoulders-display-vietnamese.woff2',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // cache: 'reload' để lấy bản mới từ máy chủ, không dùng bản HTTP cũ
+  e.waitUntil(caches.open(CACHE)
+    .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -26,30 +48,18 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname.includes('/music/')) return;          // file nhạc: để trình duyệt tự xử lý
   if (req.headers.has('range')) return;
 
-  // Mạng trước để luôn có bản mới nhất; nhưng nếu mạng chậm quá 3 giây
-  // (sóng yếu khi đi đường) thì mở ngay bản đã lưu.
-  const fromCache = () => caches.match(req, { ignoreSearch: true })
-    .then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : undefined));
-
-  const network = fetch(req).then((res) => {
-    if (res.ok) {
-      const copy = res.clone();
-      e.waitUntil(caches.open(CACHE).then((c) => c.put(req, copy)));
-    }
-    return res;
-  });
-  network.catch(() => {}); // tránh lỗi "unhandled rejection" khi bản đã lưu được dùng trước
-
+  // Bộ nhớ đệm trước (mở app tức thì, kể cả khi mất sóng); không có thì lấy từ mạng
   e.respondWith((async () => {
-    const timeout = new Promise((resolve) => setTimeout(resolve, 3000, null));
+    const cache = await caches.open(CACHE);
+    const hit = await cache.match(req, { ignoreSearch: true }) ||
+      (req.mode === 'navigate' ? await cache.match('index.html') : undefined);
+    if (hit) return hit;
     try {
-      const res = await Promise.race([network, timeout]);
-      if (res) return res;
-      const cached = await fromCache();
-      return cached || await network;
+      const res = await fetch(req);
+      if (res.ok) e.waitUntil(cache.put(req, res.clone()));
+      return res;
     } catch {
-      const cached = await fromCache();
-      return cached || Response.error();
+      return Response.error();
     }
   })());
 });
